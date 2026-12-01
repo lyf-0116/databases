@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* Make `execute_many()` atomic: the batch now runs inside its own transaction
+  (or a savepoint when a transaction is already open), so a failing row no
+  longer leaves the earlier rows of the batch committed. The connection is
+  held for the whole batch, so committing the internal transaction cannot
+  release the connection and detach it from the database mid-operation.
+* The exception raised by a failing `execute_many()` batch now carries a
+  `rows_applied` attribute with the number of rows that had been applied
+  before the failure (the batch itself is rolled back).
+
 ## 0.9.0 (February 23th, 2024)
 
 ### Changed

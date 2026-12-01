@@ -113,6 +113,12 @@ async for row in database.iterate(query=query):
 await database.disconnect()
 ```
 
+`execute_many()` applies the whole batch atomically: it runs inside its own
+transaction (or a savepoint when a transaction is already open), so if any
+row fails, every row of the batch is rolled back. The raised exception keeps
+its original type, and exposes a `rows_applied` attribute holding the number
+of rows that had been applied before the failure.
+
 Connections are managed as a task-local state, with driver implementations
 transparently using connection pooling behind the scenes.
 

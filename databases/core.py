@@ -321,8 +321,17 @@ class Connection:
         self, query: typing.Union[ClauseElement, str], values: list
     ) -> None:
         queries = [self._build_query(query, values_set) for values_set in values]
-        async with self._query_lock:
-            await self._connection.execute_many(queries)
+        # Hold the connection for the whole batch, so that the transaction
+        # below never drives the connection counter to zero (which would
+        # release the connection and detach it from the database) when it
+        # commits or rolls back.
+        async with self:
+            # Wrap the batch in a transaction of its own, so that either
+            # every row is applied or none of them are. If a transaction is
+            # already open on this connection a savepoint is used instead.
+            async with self.transaction():
+                async with self._query_lock:
+                    await self._connection.execute_many(queries)
 
     async def iterate(
         self,

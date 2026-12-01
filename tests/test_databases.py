@@ -331,6 +331,104 @@ async def test_ddl_queries(database_url):
             await database.execute(query)
 
 
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_execute_many_is_atomic(database_url):
+    """
+    A failing `execute_many()` batch must not commit partial rows. The raised
+    exception reports how many rows were applied before the failure.
+    """
+    async with Database(database_url) as database:
+        query = notes.insert()
+        values = [
+            {"id": 1, "text": "example1", "completed": True},
+            {"id": 1, "text": "example2", "completed": False},  # duplicate pk
+            {"id": 2, "text": "example3", "completed": True},
+        ]
+        with pytest.raises(Exception) as excinfo:
+            await database.execute_many(query, values)
+        assert excinfo.value.rows_applied == 1
+
+        # The whole batch has been rolled back, so a rerun sees a clean table.
+        query = notes.select()
+        results = await database.fetch_all(query=query)
+        assert len(results) == 0
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_execute_many_is_atomic_within_transaction(database_url):
+    """
+    Inside an outer transaction, a failing `execute_many()` batch rolls back
+    to a savepoint, leaving the outer transaction's changes intact.
+    """
+    async with Database(database_url) as database:
+        async with database.transaction(force_rollback=True):
+            query = notes.insert()
+            values = {"id": 1, "text": "example1", "completed": True}
+            await database.execute(query, values)
+
+            values = [
+                {"id": 2, "text": "example2", "completed": True},
+                {"id": 1, "text": "example3", "completed": False},  # duplicate pk
+            ]
+            with pytest.raises(Exception) as excinfo:
+                await database.execute_many(query, values)
+            assert excinfo.value.rows_applied == 1
+
+            query = notes.select()
+            results = await database.fetch_all(query=query)
+            assert len(results) == 1
+            assert results[0]["text"] == "example1"
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_execute_many_commit_visible_afterwards(database_url):
+    """
+    A successful `execute_many()` commits its rows, which remain readable
+    from later statements, even on a freshly acquired connection.
+    """
+    async with Database(database_url) as database:
+        try:
+            query = notes.insert()
+            values = [
+                {"id": 1, "text": "example1", "completed": True},
+                {"id": 2, "text": "example2", "completed": False},
+            ]
+            await database.execute_many(query, values)
+
+            query = notes.select()
+            results = await database.fetch_all(query=query)
+            assert len(results) == 2
+        finally:
+            await database.execute(notes.delete())
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_execute_many_on_unacquired_connection(database_url):
+    """
+    `connection.execute_many()` manages the connection and the transaction
+    boundary itself when the caller does not hold the connection open.
+    """
+    async with Database(database_url) as database:
+        try:
+            connection = database.connection()
+            query = notes.insert()
+            values = [
+                {"id": 1, "text": "example1", "completed": True},
+                {"id": 2, "text": "example2", "completed": False},
+            ]
+            await connection.execute_many(query, values)
+
+            query = notes.select()
+            results = await database.fetch_all(query=query)
+            assert len(results) == 2
+        finally:
+            await database.execute(notes.delete())
+
+
 @pytest.mark.parametrize("exception", [Exception, asyncio.CancelledError])
 @pytest.mark.parametrize("database_url", DATABASE_URLS)
 @async_adapter

@@ -177,10 +177,18 @@ class AiopgConnection(ConnectionBackend):
     async def execute_many(self, queries: typing.List[ClauseElement]) -> None:
         assert self._connection is not None, "Connection is not acquired"
         cursor = await self._connection.cursor()
+        rows_applied = 0
         try:
             for single_query in queries:
                 single_query, args, _, _ = self._compile(single_query)
                 await cursor.execute(single_query, args)
+                rows_applied += 1
+        except Exception as exc:
+            # Report how many rows were applied before the failure. The
+            # transaction wrapping the batch rolls them back, but the count
+            # tells the caller which row failed.
+            exc.rows_applied = rows_applied  # type: ignore[attr-defined]
+            raise
         finally:
             cursor.close()
 
