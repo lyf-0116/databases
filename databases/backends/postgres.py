@@ -14,6 +14,7 @@ from databases.interfaces import (
     DatabaseBackend,
     Record as RecordInterface,
     TransactionBackend,
+    TransactionState,
 )
 
 logger = logging.getLogger("databases")
@@ -199,6 +200,7 @@ class PostgresConnection(ConnectionBackend):
 
 class PostgresTransaction(TransactionBackend):
     def __init__(self, connection: PostgresConnection):
+        super().__init__()
         self._connection = connection
         self._transaction: typing.Optional[asyncpg.transaction.Transaction] = None
 
@@ -208,11 +210,24 @@ class PostgresTransaction(TransactionBackend):
         assert self._connection._connection is not None, "Connection is not acquired"
         self._transaction = self._connection._connection.transaction(**extra_options)
         await self._transaction.start()
+        self._state = TransactionState.STARTED
 
     async def commit(self) -> None:
+        if self.is_failed:
+            raise RuntimeError("Transaction is in a failed state and cannot commit")
         assert self._transaction is not None
-        await self._transaction.commit()
+        try:
+            await self._transaction.commit()
+        except BaseException:
+            self._state = TransactionState.FAILED
+            raise
+        self._state = TransactionState.COMMITTED
 
     async def rollback(self) -> None:
         assert self._transaction is not None
-        await self._transaction.rollback()
+        try:
+            await self._transaction.rollback()
+        except BaseException:
+            self._state = TransactionState.FAILED
+            raise
+        self._state = TransactionState.ROLLED_BACK

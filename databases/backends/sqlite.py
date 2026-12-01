@@ -13,7 +13,12 @@ from sqlalchemy.sql.ddl import DDLElement
 
 from databases.backends.common.records import Record, Row, create_column_maps
 from databases.core import LOG_EXTRA, DatabaseURL
-from databases.interfaces import ConnectionBackend, DatabaseBackend, TransactionBackend
+from databases.interfaces import (
+    ConnectionBackend,
+    DatabaseBackend,
+    TransactionBackend,
+    TransactionState,
+)
 
 logger = logging.getLogger("databases")
 
@@ -217,6 +222,7 @@ class SQLiteConnection(ConnectionBackend):
 
 class SQLiteTransaction(TransactionBackend):
     def __init__(self, connection: SQLiteConnection):
+        super().__init__()
         self._connection = connection
         self._is_root = False
         self._savepoint_name = ""
@@ -236,25 +242,38 @@ class SQLiteTransaction(TransactionBackend):
                 f"SAVEPOINT {self._savepoint_name}"
             ) as cursor:
                 await cursor.close()
+        self._state = TransactionState.STARTED
 
     async def commit(self) -> None:
+        if self.is_failed:
+            raise RuntimeError("Transaction is in a failed state and cannot commit")
         assert self._connection._connection is not None, "Connection is not acquired"
-        if self._is_root:
-            async with self._connection._connection.execute("COMMIT") as cursor:
-                await cursor.close()
-        else:
-            async with self._connection._connection.execute(
-                f"RELEASE SAVEPOINT {self._savepoint_name}"
-            ) as cursor:
-                await cursor.close()
+        try:
+            if self._is_root:
+                async with self._connection._connection.execute("COMMIT") as cursor:
+                    await cursor.close()
+            else:
+                async with self._connection._connection.execute(
+                    f"RELEASE SAVEPOINT {self._savepoint_name}"
+                ) as cursor:
+                    await cursor.close()
+        except BaseException:
+            self._state = TransactionState.FAILED
+            raise
+        self._state = TransactionState.COMMITTED
 
     async def rollback(self) -> None:
         assert self._connection._connection is not None, "Connection is not acquired"
-        if self._is_root:
-            async with self._connection._connection.execute("ROLLBACK") as cursor:
-                await cursor.close()
-        else:
-            async with self._connection._connection.execute(
-                f"ROLLBACK TO SAVEPOINT {self._savepoint_name}"
-            ) as cursor:
-                await cursor.close()
+        try:
+            if self._is_root:
+                async with self._connection._connection.execute("ROLLBACK") as cursor:
+                    await cursor.close()
+            else:
+                async with self._connection._connection.execute(
+                    f"ROLLBACK TO SAVEPOINT {self._savepoint_name}"
+                ) as cursor:
+                    await cursor.close()
+        except BaseException:
+            self._state = TransactionState.FAILED
+            raise
+        self._state = TransactionState.ROLLED_BACK

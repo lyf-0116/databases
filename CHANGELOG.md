@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* Fix `IndexError` when committing or rolling back a transaction from a child
+  task. The transaction now binds to the connection it was started on through
+  a context-local mapping, so the inherited backend no longer resolves against
+  the child task's empty transaction stack.
+* Make transaction bookkeeping failure-safe: `start()` only records the
+  transaction after the connection is acquired and the backend transaction is
+  opened, while `commit()`/`rollback()` only pop the stack, release the
+  connection and clear the contextvar ledger after the backend call succeeds.
+* Add a `TransactionState` lifecycle (`STARTED`, `COMMITTED`, `ROLLED_BACK`,
+  `FAILED`) to `TransactionBackend`. A failed commit cannot be retried (it
+  could double-commit), but a best-effort rollback remains available.
+
 ## 0.9.0 (February 23th, 2024)
 
 ### Changed

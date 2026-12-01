@@ -528,6 +528,160 @@ async def test_transaction_commit(database_url):
 
 @pytest.mark.parametrize("database_url", DATABASE_URLS)
 @async_adapter
+async def test_transaction_committed_from_child_task(database_url):
+    """
+    Ensure a transaction opened in the parent task can be committed from a
+    child task. The child inherits the backend through the context copy, but
+    must operate on the connection the transaction was actually opened on
+    rather than the child task's own (empty) transaction stack.
+    """
+    async with Database(database_url) as database:
+        transaction = await database.transaction()
+        parent_connection = database.connection()
+        try:
+            await database.execute(
+                notes.insert().values(text="example1", completed=True)
+            )
+
+            async def commit_from_child_task():
+                # The child is bound to the parent's connection, not its own.
+                assert transaction._connection is parent_connection
+                await transaction.commit()
+                # The child's own context copy has cleared the ledger.
+                assert transaction._transaction is None
+
+            await asyncio.create_task(commit_from_child_task())
+
+            # Stack and counter live on the shared connection object, so the
+            # parent observes the child's teardown directly. The contextvar
+            # ledger itself is context-local and not visible across tasks.
+            assert parent_connection._transaction_stack == []
+            assert parent_connection._connection_counter == 0
+        finally:
+            query = notes.delete()
+            await database.execute(query)
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_transaction_rolled_back_from_child_task(database_url):
+    """
+    Ensure a transaction opened in the parent task can be rolled back from a
+    child task without raising on the child's empty transaction stack.
+    """
+    async with Database(database_url) as database:
+        transaction = await database.transaction()
+        parent_connection = database.connection()
+
+        async def rollback_from_child_task():
+            assert transaction._connection is parent_connection
+            await transaction.rollback()
+            assert transaction._transaction is None
+
+        await asyncio.create_task(rollback_from_child_task())
+
+        assert parent_connection._transaction_stack == []
+        assert parent_connection._connection_counter == 0
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_transaction_start_failure_leaves_nothing_behind(database_url):
+    """
+    If `start()` fails while acquiring the connection or opening the backend
+    transaction, the contextvar ledger, transaction stack and connection
+    counter must all remain untouched so the connection stays usable.
+    """
+    async with Database(database_url) as database:
+        connection = database.connection()
+        transaction = database.transaction()
+
+        with patch.object(
+            connection._connection,
+            "acquire",
+            new=AsyncMock(side_effect=RuntimeError),
+        ):
+            with pytest.raises(RuntimeError):
+                await transaction.start()
+
+        assert connection._transaction_stack == []
+        assert transaction._transaction is None
+        assert connection._connection_counter == 0
+
+        # The connection must still be usable after the failed start.
+        assert await database.fetch_val("SELECT 1 AS value") == 1
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
+async def test_transaction_commit_failure_keeps_state(database_url):
+    """
+    When the backend commit raises, the transaction must stay on the stack and
+    in the contextvar ledger (connection still acquired), and be marked failed
+    so it cannot be committed a second time. A best-effort rollback remains
+    available to recover.
+    """
+    from databases.interfaces import TransactionBackend, TransactionState
+
+    async with Database(database_url) as database:
+        transaction = await database.transaction()
+        connection = transaction._connection
+        real_backend = transaction._transaction
+        assert real_backend is not None
+
+        class FailingTransactionBackend(TransactionBackend):
+            """Wraps the real backend but fails the first commit attempt."""
+
+            def __init__(self, wrapped: TransactionBackend):
+                super().__init__()
+                self._wrapped = wrapped
+
+            async def start(self, is_root, extra_options):
+                await self._wrapped.start(is_root, extra_options)
+                self._state = TransactionState.STARTED
+
+            async def commit(self):
+                if self.is_failed:
+                    raise RuntimeError(
+                        "Transaction is in a failed state and cannot commit"
+                    )
+                try:
+                    raise RuntimeError("simulated backend commit failure")
+                except BaseException:
+                    self._state = TransactionState.FAILED
+                    raise
+
+            async def rollback(self):
+                await self._wrapped.rollback()
+                self._state = TransactionState.ROLLED_BACK
+
+        failing_backend = FailingTransactionBackend(real_backend)
+        transaction._transaction = failing_backend
+
+        with pytest.raises(RuntimeError):
+            await transaction.commit()
+
+        assert failing_backend.state is TransactionState.FAILED
+        # The core layer never popped the stack or released the connection.
+        assert connection._transaction_stack[-1] is transaction
+        assert transaction._transaction is failing_backend
+        assert connection._connection_counter == 1
+
+        # A second commit is rejected to avoid committing twice.
+        with pytest.raises(RuntimeError):
+            await transaction.commit()
+
+        # An explicit rollback remains available as a best-effort recovery.
+        await transaction.rollback()
+
+        assert failing_backend.state is TransactionState.ROLLED_BACK
+        assert connection._transaction_stack == []
+        assert transaction._transaction is None
+        assert connection._connection_counter == 0
+
+
+@pytest.mark.parametrize("database_url", DATABASE_URLS)
+@async_adapter
 async def test_transaction_context_child_task_inheritance(database_url):
     """
     Ensure that transactions are inherited by child tasks.

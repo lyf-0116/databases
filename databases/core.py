@@ -40,6 +40,15 @@ _ACTIVE_TRANSACTIONS: ContextVar[
     typing.Optional["weakref.WeakKeyDictionary['Transaction', 'TransactionBackend']"]
 ] = ContextVar("databases:active_transactions", default=None)
 
+# Maps a `Transaction` to the `Connection` it was started on, per context.
+# A context-local mapping (rather than an attribute on the transaction) is
+# required because a single `Transaction` instance can be started from several
+# concurrent tasks, each of which must keep its own connection, while child
+# tasks still inherit the binding of their parent.
+_TRANSACTION_CONNECTIONS: ContextVar[
+    typing.Optional["weakref.WeakKeyDictionary['Transaction', 'Connection']"]
+] = ContextVar("databases:transaction_connections", default=None)
+
 
 class Database:
     SUPPORTED_BACKENDS = {
@@ -377,8 +386,31 @@ class Transaction:
 
     @property
     def _connection(self) -> "Connection":
-        # Returns the same connection if called multiple times
+        # Once started, always use the connection the transaction was opened
+        # on (inherited by child tasks through the context copy). Before start
+        # we resolve the connection lazily, so a transaction created before
+        # `connect()` still picks up the connection that exists at start time.
+        connections = _TRANSACTION_CONNECTIONS.get()
+        if connections is not None and self in connections:
+            return connections[self]
         return self._connection_callable()
+
+    def _bind_connection(self, connection: "Connection") -> None:
+        connections = _TRANSACTION_CONNECTIONS.get()
+        if connections is None:
+            connections = weakref.WeakKeyDictionary()
+        else:
+            connections = connections.copy()
+        connections[self] = connection
+        _TRANSACTION_CONNECTIONS.set(connections)
+
+    def _unbind_connection(self) -> None:
+        connections = _TRANSACTION_CONNECTIONS.get()
+        if connections is None or self not in connections:
+            return
+        connections = connections.copy()
+        connections.pop(self, None)
+        _TRANSACTION_CONNECTIONS.set(connections)
 
     @property
     def _transaction(self) -> typing.Optional["TransactionBackend"]:
@@ -446,34 +478,78 @@ class Transaction:
         return wrapper  # type: ignore
 
     async def start(self) -> "Transaction":
-        self._transaction = self._connection._connection.transaction()
+        connection = self._connection_callable()
+        backend_transaction = connection._connection.transaction()
+        async with connection._transaction_lock:
+            # Acquire the underlying connection before opening anything on
+            # the backend, so a failed acquire leaves nothing behind.
+            await connection.__aenter__()
+            try:
+                is_root = not connection._transaction_stack
+                await backend_transaction.start(
+                    is_root=is_root, extra_options=self._extra_options
+                )
+            except BaseException:
+                # Release the acquired connection; nothing was opened on the
+                # backend, so neither the contextvar ledger nor the stack must
+                # be touched.
+                await connection.__aexit__()
+                raise
 
-        async with self._connection._transaction_lock:
-            is_root = not self._connection._transaction_stack
-            await self._connection.__aenter__()
-            await self._transaction.start(
-                is_root=is_root, extra_options=self._extra_options
-            )
-            self._connection._transaction_stack.append(self)
+            # Only record the transaction once the connection is acquired and
+            # the backend transaction has been started successfully.
+            self._transaction = backend_transaction
+            self._bind_connection(connection)
+            connection._transaction_stack.append(self)
         return self
 
     async def commit(self) -> None:
+        connection = self._connection
         async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
             assert self._transaction is not None
-            await self._transaction.commit()
-            await self._connection.__aexit__()
+            if not connection._transaction_stack:
+                raise RuntimeError(
+                    "Cannot commit: the transaction is not active on its "
+                    "connection (it may already have been committed or rolled back)"
+                )
+            assert connection._transaction_stack[-1] is self
+
+            try:
+                await self._transaction.commit()
+            except BaseException:
+                # The commit may or may not have reached the server, so the
+                # transaction must stay on the stack and in the ledger to
+                # allow an explicit rollback/retry decision by the caller.
+                raise
+
+            # Tear the bookkeeping down only after the backend commit succeeded.
+            connection._transaction_stack.pop()
+            await connection.__aexit__()
             self._transaction = None
+            self._unbind_connection()
 
     async def rollback(self) -> None:
+        connection = self._connection
         async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
             assert self._transaction is not None
-            await self._transaction.rollback()
-            await self._connection.__aexit__()
+            if not connection._transaction_stack:
+                raise RuntimeError(
+                    "Cannot rollback: the transaction is not active on its "
+                    "connection (it may already have been committed or rolled back)"
+                )
+            assert connection._transaction_stack[-1] is self
+
+            try:
+                await self._transaction.rollback()
+            except BaseException:
+                # Keep the transaction on the stack and in the ledger so the
+                # failure remains observable instead of being silently dropped.
+                raise
+
+            connection._transaction_stack.pop()
+            await connection.__aexit__()
             self._transaction = None
+            self._unbind_connection()
 
 
 class _EmptyNetloc(str):
